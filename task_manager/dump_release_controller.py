@@ -1,34 +1,12 @@
 #!/usr/bin/env python3
 # -- coding: utf-8 -- #
 
-## @file dump_release_controller.py
-#  @brief IC120 ダンプ排土を制御する ROS 2 ノード
-#  @details `/start_release` (Bool) を受信すると，ダンプ関節を上げ位置 (1.0 rad) まで
-#           駆動し，目標位置到達後に `wait_seconds` 秒間待機してから初期位置 (0.0 rad) へ戻す一連の動作を実行する．
-#           完了時に `/end_release` (Bool) をパブリッシュする．
-#
-#  @par Subsctibe Topics
-#   - `/start_release` (std_msgs/Bool) : 排土動作開始トリガー
-#   - `/{robot_namespace}/joint_states` (sensor_msgs/JointState) : ダンプ関節の現在角度
-#
-#  @par Publish Topics
-#   - `/{robot_namespace}/rot_dump_cmd` (com3_msgs/JointCmd) : ダンプ関節への角度指令
-#   - `/end_release` (std_msgs/Bool) : 排土動作完了通知
-#
-#  @par Parameters
-#   - `robot_namespace` (string, default: "ic120_0") : ロボット名前空間（トピック名に使用）
-#   - `dump_joint_name` (string, default: "dump_joint") : 制御対象の関節名
-#   - `wait_seconds` (double, default: 3.0) : 上げ位置での待機時間 [s]
-#   - `tolerance` (double, default: 0.02) : 目標位置到達判定の許容誤差 [rad]
-
-
 import rclpy
 from rclpy.node import Node
 
 from std_msgs.msg import Bool
 from sensor_msgs.msg import JointState
 from com3_msgs.msg import JointCmd
-
 
 class ReleaseController(Node):
     def __init__(self):
@@ -39,15 +17,19 @@ class ReleaseController(Node):
         self.declare_parameter('dump_joint_name', 'dump_joint')
         self.declare_parameter('wait_seconds', 3.0)
         self.declare_parameter('tolerance', 0.02)
+        # 1回のステップ(0.05秒)で動かす角度（スムーズな動作のため追加）
+        self.declare_parameter('step_size', 0.02) 
 
         self.robot_namespace = self.get_parameter('robot_namespace').value
         self.dump_joint_name = self.get_parameter('dump_joint_name').value
         self.wait_seconds = float(self.get_parameter('wait_seconds').value)
         self.tolerance = float(self.get_parameter('tolerance').value)
+        self.step_size = float(self.get_parameter('step_size').value)
 
         # State
         self.state = 'IDLE'   # IDLE / RAISING / WAITING / LOWERING
-        self.current_dump_pos = None
+        self.current_dump_pos = 0.0
+        self.target_dump_pos = 0.0
         self.wait_timer = None
 
         # Subscribers
@@ -78,7 +60,10 @@ class ReleaseController(Node):
             10
         )
 
-        self.get_logger().info('release_controller started')
+        # 常に小刻みに角度を送信し続けるためのメインループタイマー
+        self.control_timer = self.create_timer(0.05, self.control_timer_callback)
+
+        self.get_logger().info('release_controller started (Smooth version)')
 
     def start_release_callback(self, msg: Bool):
         if not msg.data:
@@ -89,7 +74,7 @@ class ReleaseController(Node):
             return
 
         self.get_logger().info('Received /start_release = True, start raising vessel')
-        self.publish_dump_cmd(target_position=1.0)
+        self.target_dump_pos = 1.0  # 目標を1.0(全開)に設定
         self.state = 'RAISING'
 
     def joint_state_callback(self, msg: JointState):
@@ -100,13 +85,14 @@ class ReleaseController(Node):
         if idx >= len(msg.position):
             return
 
-        self.current_dump_pos = msg.position[idx]
+        # 実際の角度をここでチェックして、到達判定を行う
+        actual_pos = msg.position[idx]
 
         # 上げ動作中：1.0 ± tol に入ったら n 秒待機
         if self.state == 'RAISING':
-            if self.is_close(self.current_dump_pos, 1.0, self.tolerance):
+            if self.is_close(actual_pos, 1.0, self.tolerance):
                 self.get_logger().info(
-                    f'{self.dump_joint_name} reached raised position: {self.current_dump_pos:.3f}. '
+                    f'{self.dump_joint_name} reached raised position: {actual_pos:.3f}. '
                     f'Wait {self.wait_seconds} seconds.'
                 )
                 self.state = 'WAITING'
@@ -114,15 +100,33 @@ class ReleaseController(Node):
 
         # 下げ動作中：0.0 ± tol に入ったら完了
         elif self.state == 'LOWERING':
-            if self.is_close(self.current_dump_pos, 0.0, self.tolerance):
+            if self.is_close(actual_pos, 0.0, self.tolerance):
                 self.get_logger().info(
-                    f'{self.dump_joint_name} returned to initial position: {self.current_dump_pos:.3f}. '
+                    f'{self.dump_joint_name} returned to initial position: {actual_pos:.3f}. '
                     'Publish /end_release = True'
                 )
                 end_msg = Bool()
                 end_msg.data = True
                 self.end_pub.publish(end_msg)
                 self.state = 'IDLE'
+
+    def control_timer_callback(self):
+        # IDLEかWAITINGの時は何もしない
+        if self.state in ['IDLE', 'WAITING']:
+            return
+
+        # 目標(target)に向けて、現在値(current)を少しずつ(step_size)近づける
+        if self.current_dump_pos < self.target_dump_pos:
+            self.current_dump_pos += self.step_size
+            if self.current_dump_pos > self.target_dump_pos:
+                self.current_dump_pos = self.target_dump_pos
+        elif self.current_dump_pos > self.target_dump_pos:
+            self.current_dump_pos -= self.step_size
+            if self.current_dump_pos < self.target_dump_pos:
+                self.current_dump_pos = self.target_dump_pos
+
+        # 計算した少しずつの角度を送信
+        self.publish_dump_cmd(self.current_dump_pos)
 
     def start_wait_timer(self):
         if self.wait_timer is not None:
@@ -140,26 +144,18 @@ class ReleaseController(Node):
             return
 
         self.get_logger().info('Wait finished, start lowering vessel')
-        self.publish_dump_cmd(target_position=0.0)
+        self.target_dump_pos = 0.0 # 目標を0.0(初期位置)に設定
         self.state = 'LOWERING'
 
-    def publish_dump_cmd(self, target_position: float):
+    def publish_dump_cmd(self, position: float):
         msg = JointCmd()
         msg.joint_name = [self.dump_joint_name]
-        msg.position = [float(target_position)]
-        #msg.velocity = [0.0]
-        #msg.effort = [0.0]
+        msg.position = [float(position)]
         self.dump_cmd_pub.publish(msg)
-
-        self.get_logger().info(
-            f'Publish /ic120/rot_dump_cmd: '
-            f'joint_name=[{self.dump_joint_name}], position=[{target_position}], velocity=[0.0], effort=[0.0]'
-        )
 
     @staticmethod
     def is_close(value: float, target: float, tol: float) -> bool:
         return abs(value - target) <= tol
-
 
 def main(args=None):
     rclpy.init(args=args)
@@ -169,7 +165,6 @@ def main(args=None):
     finally:
         node.destroy_node()
         rclpy.shutdown()
-
 
 if __name__ == '__main__':
     main()
