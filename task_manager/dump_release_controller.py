@@ -147,8 +147,8 @@ class ReleaseController(Node):
         msg = JointCmd()
         msg.joint_name = [self.dump_joint_name]
         msg.position = [float(target_position)]
-        msg.velocity = [0.0]
-        msg.effort = [0.0]
+        #msg.velocity = [0.0]
+        #msg.effort = [0.0]
         self.dump_cmd_pub.publish(msg)
 
         self.get_logger().info(
