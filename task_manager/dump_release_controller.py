@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# -- coding: utf-8 -- #
+# -*- coding: utf-8 -*-
 
 import rclpy
 from rclpy.node import Node
@@ -17,8 +17,8 @@ class ReleaseController(Node):
         self.declare_parameter('dump_joint_name', 'dump_joint')
         self.declare_parameter('wait_seconds', 3.0)
         self.declare_parameter('tolerance', 0.02)
-        # 1回のステップ(0.05秒)で動かす角度（スムーズな動作のため追加）
-        self.declare_parameter('step_size', 0.02) 
+        # 滑らかに動かすためのステップ幅
+        self.declare_parameter('step_size', 0.005) 
 
         self.robot_namespace = self.get_parameter('robot_namespace').value
         self.dump_joint_name = self.get_parameter('dump_joint_name').value
@@ -26,10 +26,12 @@ class ReleaseController(Node):
         self.tolerance = float(self.get_parameter('tolerance').value)
         self.step_size = float(self.get_parameter('step_size').value)
 
-        # State
-        self.state = 'IDLE'   # IDLE / RAISING / WAITING / LOWERING
+        # State (PRE_WAIT を追加)
+        self.state = 'IDLE'   # IDLE / PRE_WAIT / RAISING / WAITING / LOWERING
         self.current_dump_pos = 0.0
         self.target_dump_pos = 0.0
+        
+        self.pre_wait_timer = None
         self.wait_timer = None
 
         # Subscribers
@@ -60,21 +62,31 @@ class ReleaseController(Node):
             10
         )
 
-        # 常に小刻みに角度を送信し続けるためのメインループタイマー
+        # 常に小刻みに角度を送信し続けるためのメインループタイマー(20Hz)
         self.control_timer = self.create_timer(0.05, self.control_timer_callback)
 
-        self.get_logger().info('release_controller started (Smooth version)')
+        self.get_logger().info('release_controller started (Smooth & Stable version)')
 
     def start_release_callback(self, msg: Bool):
         if not msg.data:
             return
 
         if self.state != 'IDLE':
-            self.get_logger().warn(f'Ignoring /start_release because state = {self.state}')
             return
 
-        self.get_logger().info('Received /start_release = True, start raising vessel')
-        self.target_dump_pos = 1.0  # 目標を1.0(全開)に設定
+        # ★ 修正ポイント: 到着後、すぐに上げずに「2秒待機」状態(PRE_WAIT)に入る
+        self.get_logger().info('Received /start_release. Waiting 2.0s for the vehicle to stabilize...')
+        self.state = 'PRE_WAIT'
+        self.pre_wait_timer = self.create_timer(2.0, self.pre_wait_timer_callback)
+
+    # ★ 修正ポイント: 2秒経ったら実際に目標値をセットしてRAISING状態にする
+    def pre_wait_timer_callback(self):
+        if self.pre_wait_timer is not None:
+            self.pre_wait_timer.cancel()
+            self.pre_wait_timer = None
+            
+        self.get_logger().info('Vehicle stabilized. Start raising vessel.')
+        self.target_dump_pos = 1.0
         self.state = 'RAISING'
 
     def joint_state_callback(self, msg: JointState):
@@ -85,37 +97,29 @@ class ReleaseController(Node):
         if idx >= len(msg.position):
             return
 
-        # 実際の角度をここでチェックして、到達判定を行う
         actual_pos = msg.position[idx]
 
-        # 上げ動作中：1.0 ± tol に入ったら n 秒待機
         if self.state == 'RAISING':
             if self.is_close(actual_pos, 1.0, self.tolerance):
                 self.get_logger().info(
-                    f'{self.dump_joint_name} reached raised position: {actual_pos:.3f}. '
-                    f'Wait {self.wait_seconds} seconds.'
+                    f'{self.dump_joint_name} reached raised position. Wait {self.wait_seconds} seconds.'
                 )
                 self.state = 'WAITING'
                 self.start_wait_timer()
 
-        # 下げ動作中：0.0 ± tol に入ったら完了
         elif self.state == 'LOWERING':
             if self.is_close(actual_pos, 0.0, self.tolerance):
-                self.get_logger().info(
-                    f'{self.dump_joint_name} returned to initial position: {actual_pos:.3f}. '
-                    'Publish /end_release = True'
-                )
+                self.get_logger().info(f'{self.dump_joint_name} returned to initial position.')
                 end_msg = Bool()
                 end_msg.data = True
                 self.end_pub.publish(end_msg)
                 self.state = 'IDLE'
 
     def control_timer_callback(self):
-        # IDLEかWAITINGの時は何もしない
-        if self.state in ['IDLE', 'WAITING']:
+        # IDLE, PRE_WAIT, WAITING の時は何もしない
+        if self.state in ['IDLE', 'PRE_WAIT', 'WAITING']:
             return
 
-        # 目標(target)に向けて、現在値(current)を少しずつ(step_size)近づける
         if self.current_dump_pos < self.target_dump_pos:
             self.current_dump_pos += self.step_size
             if self.current_dump_pos > self.target_dump_pos:
@@ -125,7 +129,6 @@ class ReleaseController(Node):
             if self.current_dump_pos < self.target_dump_pos:
                 self.current_dump_pos = self.target_dump_pos
 
-        # 計算した少しずつの角度を送信
         self.publish_dump_cmd(self.current_dump_pos)
 
     def start_wait_timer(self):
@@ -144,7 +147,7 @@ class ReleaseController(Node):
             return
 
         self.get_logger().info('Wait finished, start lowering vessel')
-        self.target_dump_pos = 0.0 # 目標を0.0(初期位置)に設定
+        self.target_dump_pos = 0.0 
         self.state = 'LOWERING'
 
     def publish_dump_cmd(self, position: float):
