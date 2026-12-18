@@ -1,10 +1,30 @@
+import errno
 import os
+import socket
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, ExecuteProcess, TimerAction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, TimerAction
+from launch.substitutions import LaunchConfiguration
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
+
+def reserve_sample_domain(context):
+    # The sample uses absolute task and actuator topics shared by all its nodes.
+    domain = int(context.environment.get('ROS_DOMAIN_ID', '0'))
+    guard = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        guard.bind(f'\0opera.hackathon_sample.{domain}')
+    except OSError as error:
+        guard.close()
+        if error.errno == errno.EADDRINUSE:
+            raise RuntimeError(
+                f'ROS_DOMAIN_ID={domain} では既にサンプルが起動しています。'
+                '先に稼働中のサンプルを終了してください。') from error
+        raise
+    # Keep the socket for the launch lifetime. Linux releases it on process exit.
+    context.extend_globals({'opera_sample_domain_guard': guard})
+
 
 def generate_launch_description():
 
@@ -43,7 +63,7 @@ def generate_launch_description():
                 actions = [
                         Node(
                             package = 'zx200_autonomy',
-                            executable = 'state_machine_node',
+                            executable = LaunchConfiguration('zx200_controller'),
                             output = 'screen',
                             parameters=[{'use_sim_time': True}],
                             )
@@ -86,6 +106,10 @@ def generate_launch_description():
     # 制御指令は各ノードから直接トピックへパブリッシュされるべきです。
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            "zx200_controller", default_value="state_machine_node",
+            choices=["state_machine_node", "learned_cycle"]),
+        OpaqueFunction(function=reserve_sample_domain),
         ic120_navigation,
         dump_controller,
         zx200_arm_brain,
